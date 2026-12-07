@@ -209,6 +209,64 @@ impl ComponentManifest {
         Ok(plan)
     }
 
+    /// Build the branches to delete: the branches of [`Self::source_branch_plan`], except the ones
+    /// that belong to the components named in `excluded_components`.
+    ///
+    /// Names are matched against the manifest's component names exactly (for example
+    /// `odp-bigtop`, `hadoop-p1`, `livy3_5_1`), ignoring surrounding spaces and empty names. A
+    /// name that is not in the manifest fails the plan, because a mistyped name would otherwise
+    /// quietly leave the branch in the plan. The exclusion is by repository and branch, so when
+    /// several components share one (aliases of the same component), excluding any of them keeps
+    /// that branch. Excluding a component that is skipped anyway, such as `accelbuild`, is fine.
+    pub fn delete_plan(
+        &self,
+        excluded_components: &[String],
+    ) -> Result<Vec<ManifestRefPlan>, GitError> {
+        let excluded: Vec<&str> = excluded_components
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+
+        let unknown: Vec<&str> = excluded
+            .iter()
+            .copied()
+            .filter(|name| !self.repos.contains_key(*name))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(GitError::Other(format!(
+                "Cannot exclude component(s) that are not in the manifest: {}. Components in the manifest: {}",
+                unknown.join(", "),
+                self.repos.keys().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
+
+        let mut kept: HashSet<(String, String)> = HashSet::new();
+        for name in &excluded {
+            let entry = &self.repos[*name];
+            let repository = normalize_github_url(&entry.url)?;
+            eprintln!(
+                "Excluding component '{name}': keeping '{}' in {repository}",
+                entry.branch
+            );
+            kept.insert((repository, entry.branch.clone()));
+        }
+
+        let plan: Vec<ManifestRefPlan> = self
+            .source_branch_plan()?
+            .into_iter()
+            .filter(|operation| {
+                !kept.contains(&(operation.repository.clone(), operation.target_ref.clone()))
+            })
+            .collect();
+        if plan.is_empty() {
+            return Err(GitError::Other(
+                "Nothing is left to delete after excluding the requested components".to_string(),
+            ));
+        }
+        Ok(plan)
+    }
+
     /// Build one pull request per branch recorded in the manifest, each into its own base.
     ///
     /// `base` is the main line for the release, for example `ODP-3.2.x-main`. A branch that
@@ -908,6 +966,88 @@ repos:
             plan.iter()
                 .all(|operation| operation.target_ref == operation.source_branch)
         );
+    }
+
+    fn delete_targets(plan: &[ManifestRefPlan]) -> Vec<(&str, &str)> {
+        plan.iter()
+            .map(|operation| {
+                (
+                    operation.repository.rsplit('/').next().unwrap(),
+                    operation.target_ref.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delete_plan_without_exclusions_is_the_source_branch_plan() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        assert_eq!(
+            manifest.delete_plan(&[]).unwrap(),
+            manifest.source_branch_plan().unwrap()
+        );
+        // Blank names are ignored, so an empty job parameter excludes nothing.
+        assert_eq!(
+            manifest
+                .delete_plan(&[String::new(), "  ".to_string()])
+                .unwrap(),
+            manifest.source_branch_plan().unwrap()
+        );
+    }
+
+    #[test]
+    fn delete_plan_leaves_out_excluded_components() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        let plan = manifest
+            .delete_plan(&["hadoop".to_string(), " livy3_3_3 ".to_string()])
+            .unwrap();
+        assert_eq!(
+            delete_targets(&plan),
+            [("livy", "nightly/ODP-3.5.1.3.3.6.7")]
+        );
+    }
+
+    #[test]
+    fn delete_plan_keeps_a_branch_when_any_alias_of_it_is_excluded() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        // livy3_5_1 and livy3_5_1_alias are the same repository and branch.
+        let plan = manifest
+            .delete_plan(&["livy3_5_1_alias".to_string()])
+            .unwrap();
+        assert_eq!(
+            delete_targets(&plan),
+            [
+                ("hadoop", "nightly/ODP-3.3.6.7"),
+                ("livy", "nightly/ODP-3.3.3.3.3.6.7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_plan_rejects_a_component_that_is_not_in_the_manifest() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        let error = manifest
+            .delete_plan(&["hadop".to_string(), "hadoop".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not in the manifest: hadop."), "{error}");
+        assert!(error.contains("livy3_5_1"), "{error}");
+    }
+
+    #[test]
+    fn delete_plan_allows_excluding_a_component_that_is_skipped_anyway() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        let plan = manifest.delete_plan(&["accelbuild".to_string()]).unwrap();
+        assert_eq!(plan, manifest.source_branch_plan().unwrap());
+    }
+
+    #[test]
+    fn delete_plan_fails_when_everything_is_excluded() {
+        let manifest = ComponentManifest::from_yaml(MULTI_VERSION_MANIFEST).unwrap();
+        let all: Vec<String> = ["hadoop", "livy3_3_3", "livy3_5_1"]
+            .map(String::from)
+            .to_vec();
+        assert!(manifest.delete_plan(&all).is_err());
     }
 
     #[test]

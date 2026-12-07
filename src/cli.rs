@@ -635,6 +635,12 @@ pub struct DeleteBranchCommand {
     /// global --dry-run to see the branches and their current commits first.
     #[arg(long)]
     pub manifest: Option<String>,
+    /// Manifest component whose branch is kept. Repeat the option or separate names with commas
+    /// (for example odp-bigtop,hadoop-p1). Names must be in the manifest, as written there. When
+    /// components share a repository and branch, excluding any of them keeps it. Used with
+    /// --manifest.
+    #[arg(long, requires = "manifest", value_delimiter = ',')]
+    pub exclude_component: Vec<String>,
 }
 
 /// Download a tarball of selected branches
@@ -1483,6 +1489,47 @@ mod tests {
         assert_eq!(command.manifest.as_deref(), Some("component-manifest.yaml"));
         assert!(command.branch.is_none());
         assert!(!command.all);
+    }
+
+    #[test]
+    fn parses_excluded_components_from_commas_and_repeats() {
+        let args = AppArgs::try_parse_from([
+            "git_sync",
+            "branch",
+            "delete",
+            "--manifest",
+            "component-manifest.yaml",
+            "--exclude-component",
+            "odp-bigtop,hadoop-p1",
+            "--exclude-component",
+            "livy3_5_1",
+        ])
+        .unwrap();
+        let Command::Branch {
+            cmd: BranchCommand::Delete(command),
+        } = args.command
+        else {
+            panic!("Expected branch delete command");
+        };
+        assert_eq!(
+            command.exclude_component,
+            ["odp-bigtop", "hadoop-p1", "livy3_5_1"]
+        );
+    }
+
+    #[test]
+    fn rejects_excluded_components_without_a_manifest() {
+        assert!(
+            AppArgs::try_parse_from([
+                "git_sync",
+                "branch",
+                "delete",
+                "--all",
+                "--exclude-component",
+                "hadoop",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

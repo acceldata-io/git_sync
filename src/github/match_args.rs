@@ -525,9 +525,15 @@ async fn match_branch_cmds(
         BranchCommand::Delete(delete_cmd) => {
             if let Some(manifest_source) = &delete_cmd.manifest {
                 let manifest = ComponentManifest::load(manifest_source).await?;
-                let plan = manifest.source_branch_plan()?;
+                let plan = manifest.delete_plan(&delete_cmd.exclude_component)?;
                 delete_manifest_branches(client, plan, dry_run).await?;
                 return Ok(());
+            }
+
+            if !delete_cmd.exclude_component.is_empty() {
+                return Err(GitError::Other(
+                    "--exclude-component can only be used with --manifest".to_string(),
+                ));
             }
 
             let branch = delete_cmd.branch.as_ref().ok_or_else(|| {
