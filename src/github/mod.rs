@@ -30,6 +30,8 @@ pub mod client;
 pub mod fork;
 /// Execute branch and tag operations derived from component manifests.
 pub mod manifest;
+/// Delete the branches listed in a component manifest.
+pub mod manifest_delete;
 /// Handle passed arguments
 pub mod match_args;
 /// Used to manage pull requests for libraries. Contains the Github Client implementation for

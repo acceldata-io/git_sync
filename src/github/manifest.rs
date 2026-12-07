@@ -183,23 +183,47 @@ async fn modify_one(
         .await
 }
 
-/// Whether a branch exists, asking GitHub directly instead of using the on-disk cache so a
-/// branch that was just created is seen.
+/// The commit a branch points at, or `None` when it does not exist. GitHub is asked directly
+/// instead of using the on-disk cache so a branch that was just created is seen.
+pub(super) async fn branch_tip(
+    client: &GithubClient,
+    repository: &str,
+    branch: &str,
+) -> Result<Option<String>, GitError> {
+    match client.get_branch_sha(repository, branch).await {
+        Ok(sha) => Ok(Some(sha)),
+        Err(GitError::NoSuchBranch(_)) => Ok(None),
+        Err(GitError::GithubApiError(octocrab::Error::GitHub { source, .. }))
+            if source.status_code == http::StatusCode::NOT_FOUND =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a branch exists. See [`branch_tip`].
 async fn branch_exists(
     client: &GithubClient,
     repository: &str,
     branch: &str,
 ) -> Result<bool, GitError> {
-    match client.get_branch_sha(repository, branch).await {
-        Ok(_) => Ok(true),
-        Err(GitError::NoSuchBranch(_)) => Ok(false),
-        Err(GitError::GithubApiError(octocrab::Error::GitHub { source, .. }))
-            if source.status_code == http::StatusCode::NOT_FOUND =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
+    Ok(branch_tip(client, repository, branch).await?.is_some())
+}
+
+/// Name of the temporary branch that holds `sha` so a pull request can be opened from it.
+///
+/// A pull request can only be opened from a branch, and a manifest records a commit. The name
+/// carries the head branch and the commit, so a rerun finds the branch again, and two heads that
+/// point at the same commit never share one.
+fn pinned_branch_name(head: &str, sha: &str) -> String {
+    let short: String = sha.chars().take(12).collect();
+    format!("manifest-merge/{head}-{short}")
+}
+
+/// The first seven characters of a commit, for messages.
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
 }
 
 /// Pull request settings applied to every branch in a manifest plan. The head and base of each
@@ -262,13 +286,21 @@ pub async fn open_manifest_prs(
     while let Some((operation, result)) = futures.next().await {
         let repository = repo_label(&operation.repository);
         match result {
-            Ok(PrOutcome::Merged) => {
-                client
-                    .append_slack_message(format!(
+            Ok(PrOutcome::Merged { branch_tip }) => {
+                let message = match branch_tip {
+                    Some(tip) => format!(
+                        "{repository}: merged '{}' at manifest commit {} into '{}', not including newer commits up to {}",
+                        operation.head,
+                        short_sha(&operation.sha),
+                        operation.base,
+                        short_sha(&tip)
+                    ),
+                    None => format!(
                         "{repository}: merged '{}' into '{}'",
                         operation.head, operation.base
-                    ))
-                    .await;
+                    ),
+                };
+                client.append_slack_message(message).await;
             }
             Ok(PrOutcome::Opened) => opened += 1,
             Ok(PrOutcome::UpToDate) => up_to_date += 1,
@@ -358,8 +390,9 @@ async fn queue_pr_summary(
 
 /// What happened to one pull request in a manifest run.
 enum PrOutcome {
-    /// The pull request was opened and merged.
-    Merged,
+    /// The pull request was opened and merged. `branch_tip` is the commit the head branch has
+    /// now, when that is later than the manifest commit that was merged.
+    Merged { branch_tip: Option<String> },
     /// The pull request was opened and merging was not requested. A branch with nothing to merge
     /// also ends up here, because `create_pr` does not say which it was.
     Opened,
@@ -370,12 +403,12 @@ enum PrOutcome {
 }
 
 /// `owner/repository` for a normalized HTTPS repository URL.
-fn repo_label(repository: &str) -> &str {
+pub(super) fn repo_label(repository: &str) -> &str {
     repository.trim_start_matches("https://github.com/")
 }
 
 /// The first line of an error, limited in length, so it fits on one Slack line.
-fn first_line(error: &GitError) -> String {
+pub(super) fn first_line(error: &GitError) -> String {
     error
         .to_string()
         .lines()
@@ -443,7 +476,7 @@ async fn open_one(
     // A head branch can be deleted or renamed after the manifest is generated, typically once it
     // has been merged. That is only fine to skip when the commit the manifest recorded is already
     // in the base. Anything else is a real problem and fails the run.
-    if !branch_exists(client, &operation.repository, &operation.head).await? {
+    let Some(tip) = branch_tip(client, &operation.repository, &operation.head).await? else {
         if !operation.sha.is_empty()
             && client
                 .commit_is_in_branch(&operation.repository, &operation.base, &operation.sha)
@@ -460,8 +493,62 @@ async fn open_one(
             return Ok(PrOutcome::SkippedMissingHead);
         }
         return Err(GitError::NoSuchBranch(operation.head.clone()));
+    };
+
+    // Merge the commit the manifest recorded, not whatever the branch has gained since. When the
+    // branch has moved on, the commit is put on a temporary branch to open the pull request from.
+    let moved_on = !operation.sha.is_empty() && !tip.eq_ignore_ascii_case(&operation.sha);
+    if !moved_on {
+        return open_and_merge(client, operation, options, &operation.head, None).await;
     }
 
+    let pinned = pinned_branch_name(&operation.head, &operation.sha);
+    match branch_tip(client, &operation.repository, &pinned).await? {
+        Some(existing) if existing.eq_ignore_ascii_case(&operation.sha) => {}
+        Some(existing) => {
+            return Err(GitError::Other(format!(
+                "Temporary branch '{pinned}' already exists at {existing} instead of {}; delete it and run again",
+                operation.sha
+            )));
+        }
+        None => {
+            client
+                .create_branch_from_sha(&operation.repository, &operation.sha, &pinned, true)
+                .await?;
+        }
+    }
+
+    let result = open_and_merge(client, operation, options, &pinned, Some(tip)).await;
+    // The branch is only needed until the pull request is merged. After a failure, or when the
+    // pull requests are only opened, it stays because an open pull request needs its head.
+    match &result {
+        Ok(PrOutcome::Merged { .. } | PrOutcome::UpToDate) if options.merge => {
+            if let Err(error) = client.delete_branch(&operation.repository, &pinned).await {
+                eprintln!(
+                    "Could not delete temporary branch '{pinned}' in {}: {error}",
+                    operation.repository
+                );
+            }
+        }
+        _ => eprintln!(
+            "Temporary branch '{pinned}' was left in {}",
+            operation.repository
+        ),
+    }
+    result
+}
+
+/// Open a pull request from `pr_head` into the base of `operation` and merge it when asked to.
+///
+/// `branch_tip` is set when `pr_head` holds the manifest commit while the branch itself has moved
+/// on to the commit given.
+async fn open_and_merge(
+    client: &GithubClient,
+    operation: &ManifestPrPlan,
+    options: &ManifestPrOptions,
+    pr_head: &str,
+    branch_tip: Option<String>,
+) -> Result<PrOutcome, GitError> {
     let title = options
         .title
         .clone()
@@ -469,7 +556,7 @@ async fn open_one(
     let created = client
         .create_pr(&CreatePrOptions {
             url: operation.repository.clone(),
-            head: operation.head.clone(),
+            head: pr_head.to_string(),
             base: operation.base.clone(),
             title,
             body: options.body.clone(),
@@ -497,7 +584,7 @@ async fn open_one(
             force: options.force_merge,
         })
         .await?;
-    Ok(PrOutcome::Merged)
+    Ok(PrOutcome::Merged { branch_tip })
 }
 
 fn print_pr_plan(plan: &[ManifestPrPlan], options: &ManifestPrOptions) {
@@ -507,12 +594,17 @@ fn print_pr_plan(plan: &[ManifestPrPlan], options: &ManifestPrOptions) {
         "opened"
     };
     println!(
-        "DRY RUN: {} pull request(s) would be {action}. Base branches are checked when it runs for real.",
+        "DRY RUN: {} pull request(s) would be {action}. Base branches and the current branch tips are checked when it runs for real.",
         plan.len()
     );
     for operation in plan {
+        let commit = if operation.sha.is_empty() {
+            "branch tip".to_string()
+        } else {
+            short_sha(&operation.sha)
+        };
         println!(
-            "{}\t{}\t{} -> {}",
+            "{}\t{}\t{}@{commit} -> {}",
             operation.component, operation.repository, operation.head, operation.base
         );
     }
@@ -595,6 +687,21 @@ mod tests {
             repo_label("https://github.com/acceldata-io/livy"),
             "acceldata-io/livy"
         );
+    }
+
+    #[test]
+    fn pinned_branch_name_carries_the_head_and_the_commit() {
+        let sha = "2ab44f41e318542d6dd59ce8564a19314ee13128";
+        assert_eq!(
+            pinned_branch_name("rel/ODP-AMBARI-3.0.1.1", sha),
+            "manifest-merge/rel/ODP-AMBARI-3.0.1.1-2ab44f41e318"
+        );
+        // Two heads on the same commit never share a temporary branch.
+        assert_ne!(
+            pinned_branch_name("nightly/ODP-3.3.6.7", sha),
+            pinned_branch_name("nightly/ODP-3.5.1.3.3.6.7", sha)
+        );
+        assert_eq!(short_sha(sha), "2ab44f4");
     }
 
     #[test]

@@ -29,6 +29,7 @@ use crate::github::manifest::{
     ManifestModifyOptions, ManifestPrOptions, create_manifest_branches, create_manifest_tags,
     modify_manifest_branches, open_manifest_prs,
 };
+use crate::github::manifest_delete::delete_manifest_branches;
 use crate::init::generate_config;
 use crate::manifest::ComponentManifest;
 use crate::utils::pr::{CreatePrOptions, MergePrOptions};
@@ -522,13 +523,36 @@ async fn match_branch_cmds(
             }
         }
         BranchCommand::Delete(delete_cmd) => {
+            if let Some(manifest_source) = &delete_cmd.manifest {
+                let manifest = ComponentManifest::load(manifest_source).await?;
+                let plan = manifest.source_branch_plan()?;
+                delete_manifest_branches(client, plan, dry_run).await?;
+                return Ok(());
+            }
+
+            let branch = delete_cmd.branch.as_ref().ok_or_else(|| {
+                GitError::Other("--branch is required without --manifest".to_string())
+            })?;
             let repository = delete_cmd.repository.as_ref();
+            if dry_run {
+                let targets = if delete_cmd.all {
+                    repos.clone()
+                } else {
+                    repository.cloned().into_iter().collect()
+                };
+                println!(
+                    "DRY RUN: branch '{branch}' would be deleted in {} repository(ies)",
+                    targets.len()
+                );
+                for target in targets {
+                    println!("{target}");
+                }
+                return Ok(());
+            }
             if delete_cmd.all {
-                client
-                    .delete_all_branches(&delete_cmd.branch, &repos)
-                    .await?;
+                client.delete_all_branches(branch, &repos).await?;
             } else if let Some(repository) = repository {
-                client.delete_branch(repository, &delete_cmd.branch).await?;
+                client.delete_branch(repository, branch).await?;
             }
         }
         BranchCommand::Download(download_cmd) => {
