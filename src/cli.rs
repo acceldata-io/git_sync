@@ -605,25 +605,36 @@ pub struct MergePRCommand {
 
 // --- Branch Commands ---
 
-/// Delete a branch from a repository
+/// Delete a branch from a repository, or every branch listed in a component manifest
 #[derive(Args, Clone, Debug)]
 #[command(
     group(
         ArgGroup::new("target")
         .required(true)
-        .args(&["all", "repository"])
+        .args(&["all", "repository", "manifest"])
     )
 )]
 pub struct DeleteBranchCommand {
     /// Delete a branch from a repository
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "manifest")]
     pub repository: Option<String>,
     /// Branch to delete
-    #[arg(short, long)]
-    pub branch: String,
+    #[arg(
+        short,
+        long,
+        required_unless_present = "manifest",
+        conflicts_with = "manifest"
+    )]
+    pub branch: Option<String>,
     /// Delete the specified branch for all configured repositories
-    #[arg(short, long, default_value_t = false)]
+    #[arg(short, long, default_value_t = false, conflicts_with = "manifest")]
     pub all: bool,
+    /// Component manifest path or HTTP(S) URL. The branch listed for each component is deleted, so
+    /// every component and version is handled in one run. Main lines such as ODP-main and
+    /// ODP-3.4.x-main are never deleted, and a manifest that lists one is refused. Use with the
+    /// global --dry-run to see the branches and their current commits first.
+    #[arg(long)]
+    pub manifest: Option<String>,
 }
 
 /// Download a tarball of selected branches
@@ -1429,6 +1440,98 @@ mod tests {
         };
         assert_eq!(command.head.as_deref(), Some("nightly/ODP-3.3.6.7"));
         assert!(command.manifest.is_none());
+    }
+
+    #[test]
+    fn parses_legacy_branch_delete() {
+        let args = AppArgs::try_parse_from([
+            "git_sync",
+            "branch",
+            "delete",
+            "--repository",
+            "https://github.com/acceldata-io/hadoop",
+            "--branch",
+            "my_branch",
+        ])
+        .unwrap();
+        let Command::Branch {
+            cmd: BranchCommand::Delete(command),
+        } = args.command
+        else {
+            panic!("Expected branch delete command");
+        };
+        assert_eq!(command.branch.as_deref(), Some("my_branch"));
+        assert!(command.manifest.is_none());
+    }
+
+    #[test]
+    fn parses_manifest_branch_delete() {
+        let args = AppArgs::try_parse_from([
+            "git_sync",
+            "branch",
+            "delete",
+            "--manifest",
+            "component-manifest.yaml",
+        ])
+        .unwrap();
+        let Command::Branch {
+            cmd: BranchCommand::Delete(command),
+        } = args.command
+        else {
+            panic!("Expected branch delete command");
+        };
+        assert_eq!(command.manifest.as_deref(), Some("component-manifest.yaml"));
+        assert!(command.branch.is_none());
+        assert!(!command.all);
+    }
+
+    #[test]
+    fn rejects_manifest_branch_delete_mixed_with_a_branch_or_target() {
+        for extra in [
+            ["--branch", "my_branch"],
+            ["--repository", "https://github.com/acceldata-io/hadoop"],
+        ] {
+            assert!(
+                AppArgs::try_parse_from([
+                    "git_sync",
+                    "branch",
+                    "delete",
+                    "--manifest",
+                    "component-manifest.yaml",
+                    extra[0],
+                    extra[1],
+                ])
+                .is_err(),
+                "--manifest must not be combined with {}",
+                extra[0]
+            );
+        }
+        assert!(
+            AppArgs::try_parse_from([
+                "git_sync",
+                "branch",
+                "delete",
+                "--manifest",
+                "component-manifest.yaml",
+                "--all",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_branch_delete_without_a_target_or_a_branch() {
+        assert!(AppArgs::try_parse_from(["git_sync", "branch", "delete"]).is_err());
+        assert!(
+            AppArgs::try_parse_from([
+                "git_sync",
+                "branch",
+                "delete",
+                "--repository",
+                "https://github.com/acceldata-io/hadoop",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

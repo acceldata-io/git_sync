@@ -75,8 +75,9 @@ pub struct ManifestPrPlan {
     pub head: String,
     /// Branch the changes are merged into.
     pub base: String,
-    /// Commit the manifest recorded for the head. May be empty in a hand-edited manifest. It is
-    /// only used to tell that a head branch that no longer exists was already merged.
+    /// Commit the manifest recorded for the head. It is the commit that gets merged, even when
+    /// the branch has moved on since. May be empty in a hand-edited manifest, in which case the
+    /// branch tip is merged.
     pub sha: String,
 }
 
@@ -236,6 +237,17 @@ impl ComponentManifest {
                 release,
             )?;
             validate_ref_name(&operation.component, &pr_base)?;
+            // An empty sha means "merge the branch tip". Anything else must be a real commit,
+            // because that is what gets merged.
+            if !operation.sha.is_empty()
+                && (operation.sha.len() != 40
+                    || !operation.sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(GitError::Other(format!(
+                    "Component '{}' has an invalid commit SHA '{}'",
+                    operation.component, operation.sha
+                )));
+            }
             plan.push(ManifestPrPlan {
                 component: operation.component,
                 repository: operation.repository,
@@ -944,6 +956,27 @@ repos:
         let plan = manifest.pr_plan("ODP-main", "3.3.6.7").unwrap();
         assert_eq!(plan[0].sha, "cccccccccccccccccccccccccccccccccccccccc");
         assert_eq!(plan[1].sha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
+    #[test]
+    fn pr_plan_rejects_a_malformed_sha_but_allows_a_missing_one() {
+        let manifest = ComponentManifest::from_yaml(
+            &MULTI_VERSION_MANIFEST
+                .replace("cccccccccccccccccccccccccccccccccccccccc", "not-a-sha"),
+        )
+        .unwrap();
+        assert!(manifest.pr_plan("ODP-main", "3.3.6.7").is_err());
+
+        let without_shas = ComponentManifest::from_yaml(
+            &MULTI_VERSION_MANIFEST
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("sha:"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let plan = without_shas.pr_plan("ODP-main", "3.3.6.7").unwrap();
+        assert!(plan.iter().all(|operation| operation.sha.is_empty()));
     }
 
     #[test]
